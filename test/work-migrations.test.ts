@@ -971,3 +971,106 @@ test('reviewed current decisions require the fresh target inventory and still re
     assert.equal((await f.reconcile(current, f.legacy, f.headers, true)).statusCode, 409);
   } finally { await f.close(); }
 });
+
+test('migration feed supports lightweight summary and lean replay views without mutating stored lineage', async () => {
+  const f = await fixture();
+  try {
+    const composedTarget = {
+      ...metadata('target'),
+      chapters: { '1001': 'Episode 1' },
+      chapterComposition: {
+        version: 1 as const,
+        updatedAt: 100,
+        entries: [{
+          id: 'entry-1',
+          path: '/target/1001',
+          storageChapterNumber: '1001',
+          sources: [{
+            pluginId: 'target',
+            novelId: 'book',
+            novelPath: '/target/book',
+            chapterPath: '/target/1001',
+            chapterNumber: '1001',
+            name: 'Episode 1',
+            position: 1,
+            page: '1',
+            contentType: 'html' as const,
+            releaseTime: null,
+          }],
+          primarySource: 0,
+          user: { included: true, order: 1, name: null, chapterNumber: '1001' },
+        }],
+      },
+    };
+    saveWork(f.db, f.dataDir, { ...metadata('source'), chapters: { '1': 'Episode 1' } });
+    saveWork(f.db, f.dataDir, composedTarget);
+    await f.upload('source');
+    const target = await f.upload('target');
+    const payload = f.request();
+    payload.chapterDecisions = allDecisions(f, payload);
+    const response = await f.submit(payload);
+    assert.equal(response.statusCode, 200, response.body);
+
+    const full = (await f.app.inject('/api/v1/work-migrations/' + payload.operationId)).json();
+    assert.ok(full.targetWork.metadata.chapterComposition);
+    assert.deepEqual(full.mappings[0].targetInventory, await f.inventory(target));
+
+    const summaryPage = await f.app.inject('/api/v1/work-migrations?view=summary');
+    assert.equal(summaryPage.statusCode, 200, summaryPage.body);
+    assert.equal(summaryPage.headers['cache-control'], 'no-store');
+    const summaryData = summaryPage.json();
+    assert.equal(summaryData.items.length, 1);
+    assert.equal(summaryData.hasMore, false);
+    const summary = summaryData.items[0];
+    assert.deepEqual(summary, {
+      sequence: full.sequence,
+      operationId: payload.operationId,
+      sourceWork: { id: full.sourceWork.id, revision: full.sourceWork.revision, identity: full.sourceWork.identity },
+      targetWork: { id: full.targetWork.id, revision: full.targetWork.revision, identity: full.targetWork.identity },
+      deletedSource: full.deletedSource,
+      fullDecisionCoverage: true,
+      active: true,
+    });
+    assert.equal('metadata' in summary.sourceWork, false);
+    assert.equal('metadata' in summary.targetWork, false);
+    assert.equal('mappings' in summary, false);
+    assert.equal('chapterDecisions' in summary, false);
+
+    assert.deepEqual((await f.app.inject(`/api/v1/work-migrations/${payload.operationId}?view=summary`)).json(), summary);
+    assert.deepEqual((await f.app.inject(`/api/v1/works/${targetId}/migration-history?view=summary`)).json().items, [summary]);
+
+    const replayResponse = await f.app.inject(`/api/v1/work-migrations/${payload.operationId}?view=replay`);
+    assert.equal(replayResponse.statusCode, 200, replayResponse.body);
+    const replay = replayResponse.json();
+    assert.equal(replay.operationId, full.operationId);
+    assert.equal(replay.sequence, full.sequence);
+    assert.equal(replay.active, true);
+    assert.equal(replay.fullDecisionCoverage, true);
+    assert.deepEqual(replay.deletedSource, full.deletedSource);
+    assert.deepEqual(replay.chapterDecisions, full.chapterDecisions);
+    assert.deepEqual(replay.targetWork.metadata.chapters, { '1001': 'Episode 1' });
+    assert.equal('chapterComposition' in replay.targetWork.metadata, false);
+    assert.equal('chapterComposition' in replay.sourceWork.metadata, false);
+    assert.equal('targetInventory' in replay.mappings[0], false);
+    assert.deepEqual(replay.mappings[0], {
+      source: full.mappings[0].source,
+      decision: full.mappings[0].decision,
+      target: full.mappings[0].target,
+    });
+
+    // Summary reflects revocation via events even when immutable stored summary is cached.
+    const restored = await f.app.inject({
+      method: 'PUT',
+      url: `/api/v1/works/${sourceId}?restore=true&restoreMigrationOperationId=${payload.operationId}`,
+      headers: f.headers,
+      payload: metadata('source'),
+    });
+    assert.equal(restored.statusCode, 200, restored.body);
+    const revokedSummary = (await f.app.inject(`/api/v1/work-migrations/${payload.operationId}?view=summary`)).json();
+    assert.equal(revokedSummary.active, false);
+    assert.ok(revokedSummary.sequence > summary.sequence);
+
+    assert.equal((await f.app.inject('/api/v1/work-migrations?view=replay')).statusCode, 400);
+    assert.equal((await f.app.inject(`/api/v1/work-migrations/${payload.operationId}?view=bogus`)).statusCode, 400);
+  } finally { await f.close(); }
+});

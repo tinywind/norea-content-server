@@ -8,7 +8,20 @@ import { authenticateDevice } from './auth.ts';
 import { inspectChapterInventory } from './chapter-inventory.ts';
 import { chapterFileStream } from './chapter-files.ts';
 import { problem } from './db.ts';
-import { assertMigrationNotRevoked, readWorkMigrations, readWorkMigration, recordWorkMigrationLineage, type MigrationChapterDecision, type MigrationLineageChapterDecision, type MigrationLineageMapping } from './work-migration-lineage.ts';
+import {
+  assertMigrationNotRevoked,
+  readWorkMigrations,
+  readWorkMigrationSummaries,
+  readWorkMigration,
+  readWorkMigrationSummary,
+  readWorkMigrationReplay,
+  recordWorkMigrationLineage,
+  type MigrationChapterDecision,
+  type MigrationLineageChapterDecision,
+  type MigrationLineageMapping,
+  type WorkMigrationDetailView,
+  type WorkMigrationListView,
+} from './work-migration-lineage.ts';
 import { isMigrationTextBody } from './migration-text-body.ts';
 import { availableChapter, chapterRow, chapterStoragePath, digest, type CatalogEntry, type Limits } from './packages.ts';
 import { coverBytes, deleteWork, getWork, isCoverFile, isOverrideCoverFile, metadataByteLimit, type NovelMetadataV1, type WorkEntry } from './works.ts';
@@ -509,27 +522,34 @@ export function registerWorkMigrations(app: FastifyInstance, context: { db: Data
             targetChapterNumber: { anyOf: [{ type: 'string', maxLength: 100, pattern: '^\\d+(?:\\.\\d+)?$' }, { type: 'null' }] },
           } } },
       } };
-  const pageQuery = { type: 'object', additionalProperties: false, properties: { after: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, default: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100, default: 100 } } };
-  app.get<{ Querystring: { after: number; limit: number } }>('/api/v1/work-migrations', { schema: { querystring: pageQuery,
-    description: 'Read durable migration decisions in current event order. Returns only the latest active or revoked event for each operation, with full captured source and target metadata.',
+  const pageQuery = { type: 'object', additionalProperties: false, properties: { after: { type: 'integer', minimum: 0, maximum: Number.MAX_SAFE_INTEGER, default: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100, default: 100 }, view: { type: 'string', enum: ['full', 'summary'], default: 'full' } } };
+  const detailQuery = { type: 'object', additionalProperties: false, properties: { view: { type: 'string', enum: ['full', 'summary', 'replay'], default: 'full' } } };
+  app.get<{ Querystring: { after: number; limit: number; view: WorkMigrationListView } }>('/api/v1/work-migrations', { schema: { querystring: pageQuery,
+    description: 'Read durable migration decisions in current event order. Returns only the latest active or revoked event for each operation; pass view=summary for lightweight identity and status records.',
     security: [{ bearerAuth: [] }, {}],
   } }, async (request, reply) => {
     requireRead(request); reply.header('Cache-Control', 'no-store');
-    return readWorkMigrations(db, request.query.after, request.query.limit);
+    return request.query.view === 'summary'
+      ? readWorkMigrationSummaries(db, request.query.after, request.query.limit)
+      : readWorkMigrations(db, request.query.after, request.query.limit);
   });
-  app.get<{ Params: { operationId: string } }>('/api/v1/work-migrations/:operationId', { schema: {
-    params: { type: 'object', required: ['operationId'], properties: { operationId } }, security: [{ bearerAuth: [] }, {}],
-    description: 'Recheck the current migration event immediately before applying or resuming it on another device.',
+  app.get<{ Params: { operationId: string }; Querystring: { view: WorkMigrationDetailView } }>('/api/v1/work-migrations/:operationId', { schema: {
+    params: { type: 'object', required: ['operationId'], properties: { operationId } }, querystring: detailQuery, security: [{ bearerAuth: [] }, {}],
+    description: 'Recheck the current migration event immediately before applying or resuming it on another device; pass view=summary for status/identity only or view=replay for lean recipient replay proof.',
   } }, async (request, reply) => {
     requireRead(request); reply.header('Cache-Control', 'no-store');
+    if (request.query.view === 'summary') return readWorkMigrationSummary(db, request.params.operationId);
+    if (request.query.view === 'replay') return readWorkMigrationReplay(db, request.params.operationId);
     return readWorkMigration(db, request.params.operationId);
   });
-  app.get<{ Params: { id: string }; Querystring: { after: number; limit: number } }>('/api/v1/works/:id/migration-history', { schema: { params, querystring: pageQuery,
+  app.get<{ Params: { id: string }; Querystring: { after: number; limit: number; view: WorkMigrationListView } }>('/api/v1/works/:id/migration-history', { schema: { params, querystring: pageQuery,
     description: 'Read the complete connected work-migration chain, including deleted intermediate works, using the latest event per operation.',
     security: [{ bearerAuth: [] }, {}],
   } }, async (request, reply) => {
     requireRead(request); reply.header('Cache-Control', 'no-store');
-    return readWorkMigrations(db, request.query.after, request.query.limit, request.params.id);
+    return request.query.view === 'summary'
+      ? readWorkMigrationSummaries(db, request.query.after, request.query.limit, request.params.id)
+      : readWorkMigrations(db, request.query.after, request.query.limit, request.params.id);
   });
   app.get<{ Params: { id: string } }>('/api/v1/works/:id/migration-snapshot', { schema: { params,
     description: 'Return the current work metadata/cover revision and every nondeleted chapter, including unavailable copies. No chapter body or media bytes are returned.',
