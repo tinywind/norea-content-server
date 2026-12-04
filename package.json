@@ -10,7 +10,9 @@
     "start": "node src/main.ts",
     "test": "tsc -p tsconfig.web.json && node --test test/*.test.ts",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
-    "build": "tsc -p tsconfig.web.json"
+    "build": "tsc -p tsconfig.web.json",
+    "icons:generate": "node scripts/icons.mjs --generate",
+    "icons:check": "node scripts/icons.mjs"
   },
   "dependencies": {
     "@fastify/compress": "^9.3.0",

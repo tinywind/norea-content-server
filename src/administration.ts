@@ -235,6 +235,19 @@ export async function registerAdministration(app: FastifyInstance, context: {
     await Promise.all([...active.values()].map(job => job.promise));
   });
 
+  const publicIcons: Record<string, { path: URL; type: string }> = {
+    '/favicon.ico': { path: new URL('../web/favicon.ico', import.meta.url), type: 'image/x-icon' },
+    '/favicon-96x96.png': { path: new URL('../web/favicon-96x96.png', import.meta.url), type: 'image/png' },
+    '/apple-touch-icon.png': { path: new URL('../web/apple-touch-icon.png', import.meta.url), type: 'image/png' },
+    '/icon.svg': { path: new URL('../web/icon.svg', import.meta.url), type: 'image/svg+xml; charset=utf-8' },
+    '/site.webmanifest': { path: new URL('../web/site.webmanifest', import.meta.url), type: 'application/manifest+json; charset=utf-8' },
+  };
+  for (const [url, asset] of Object.entries(publicIcons)) app.get(url, { schema: { hide: true } }, async (_request, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff').header('Cache-Control', 'public, max-age=86400');
+    try { return reply.type(asset.type).send(await readFile(asset.path)); }
+    catch { return reply.code(404).type('text/plain').send('Icon asset unavailable.'); }
+  });
+
   const assets: Record<string, { path: URL; type: string }> = {
     '/admin/': { path: new URL('../web/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
     '/admin/admin.css': { path: new URL('../web/admin.css', import.meta.url), type: 'text/css; charset=utf-8' },
@@ -244,7 +257,8 @@ export async function registerAdministration(app: FastifyInstance, context: {
     assets[`/admin/${page}`] = assets['/admin/'];
     assets[`/admin/${page}/`] = assets['/admin/'];
   }
-  app.get('/admin', async (_request, reply) => reply.redirect('/admin/'));
+  app.get('/', { schema: { hide: true } }, async (_request, reply) => reply.redirect('/admin/'));
+  app.get('/admin', { schema: { hide: true } }, async (_request, reply) => reply.redirect('/admin/'));
   for (const [url, asset] of Object.entries(assets)) app.get(url, { schema: { hide: true } }, async (_request, reply) => {
     reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     reply.header('X-Content-Type-Options', 'nosniff').header('Cache-Control', 'no-store');

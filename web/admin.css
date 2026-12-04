@@ -7,6 +7,7 @@
   --line:#dce2de;
   --teal:#08786c;
   --ink:#1b3037;
+  --brand-mark:#8de0cd;
   --red:#ac3439
 }
 * {
@@ -91,7 +92,7 @@ p {
   align-items:center
 }
 .brand-mark {
-  color:#8de0cd;
+  color:var(--brand-mark);
   font-size:26px
 }
 .brand-caption {
