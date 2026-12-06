@@ -519,3 +519,149 @@ test('accepts canonical NovelStatus values and null while rejecting non-canonica
     }
   } finally { await f.close(); }
 });
+
+test('migrates stored work, chapters, overrides, and reading state when a source changes novelPath for the same novelId', async () => {
+  const f = await fixture();
+  try {
+    const oldNovelPath = '/old-work-slug';
+    const newNovelPath = '/new-work-slug';
+    const oldId = digest(JSON.stringify(['example', oldNovelPath]));
+    const newId = digest(JSON.stringify(['example', newNovelPath]));
+    const base = metadata();
+    const initial = {
+      ...base,
+      identity: { pluginId: 'example', novelId: '6393', novelPath: oldNovelPath },
+      novel: { ...base.novel, name: 'Original Title' },
+      chapters: { '1': 'Episode 1', '2': 'Episode 2' },
+    };
+    assert.equal((await f.app.inject({ method: 'PUT', url: `/api/v1/works/${oldId}`, headers: f.headers, payload: initial })).statusCode, 200);
+    assert.equal((await f.app.inject({
+      method: 'PUT', url: `/api/v1/works/${oldId}/cover`,
+      headers: { ...f.headers, 'content-type': 'image/png' }, payload: Buffer.from('cover-bytes'),
+    })).statusCode, 200);
+
+    const uploadChapter = async (chapterPath: string, chapterNumber: string, position: number, html: string) => {
+      const form = new FormData();
+      form.append('metadata', JSON.stringify({
+        packageVersion: 1, layout: 'chapter-files',
+        identity: { pluginId: 'example', novelId: '6393', novelPath: oldNovelPath, chapterPath },
+        novel: { name: 'Original Title', isLocal: false },
+        chapter: { name: `Episode ${chapterNumber}`, chapterNumber, position, page: '1', contentType: 'html' },
+        bodyPath: 'content.html',
+        files: [{ path: 'content.html', size: Buffer.byteLength(html), modifiedAt: 1 }],
+      }));
+      form.append('content.html', new Blob([html]), 'content.html');
+      const request = new Request('http://localhost', { method: 'POST', body: form });
+      const res = await f.app.inject({
+        method: 'POST', url: '/api/v1/chapter-files',
+        headers: { ...f.headers, 'content-type': request.headers.get('content-type')! },
+        payload: Buffer.from(await request.arrayBuffer()),
+      });
+      assert.equal(res.statusCode, 200, res.body);
+    };
+    await uploadChapter(`${oldNovelPath}/6393-ep-1`, '1', 1, '<p>chapter one</p>');
+    await uploadChapter(`${oldNovelPath}/6393-ep-2`, '2', 2, '<p>chapter two</p>');
+
+    const overridePut = await f.app.inject({
+      method: 'PUT',
+      url: `/api/v1/works/${oldId}/override`,
+      headers: f.headers,
+      payload: {
+        schemaVersion: 1,
+        identity: initial.identity,
+        fields: { name: { value: 'Custom Title', updatedAt: 100 } },
+      },
+    });
+    assert.equal(overridePut.statusCode, 200, overridePut.body);
+
+    const syncKey = 'a'.repeat(64);
+    const readingMerge = await f.app.inject({
+      method: 'POST',
+      url: '/api/v1/reading-state/merge',
+      headers: f.headers,
+      payload: {
+        syncKey,
+        entries: [{
+          pluginId: 'example',
+          sourceNovelId: '6393',
+          novelPath: oldNovelPath,
+          chapterPath: `${oldNovelPath}/6393-ep-1`,
+          chapterNumber: '1',
+          page: '1',
+          unread: false,
+          progress: 100,
+          bookmark: true,
+          readAt: 1700000000,
+        }],
+      },
+    });
+    assert.equal(readingMerge.statusCode, 200, readingMerge.body);
+
+    const migratedPayload = {
+      ...initial,
+      identity: { pluginId: 'example', novelId: '6393', novelPath: newNovelPath },
+      novel: { ...initial.novel, name: 'Merged Title' },
+      chapters: { '1': 'Episode 1', '2': 'Episode 2', '3': 'Episode 3' },
+    };
+    const migrated = await f.app.inject({
+      method: 'PUT', url: `/api/v1/works/${newId}`, headers: f.headers, payload: migratedPayload,
+    });
+    assert.equal(migrated.statusCode, 200, migrated.body);
+    assert.equal(migrated.json().id, newId);
+    assert.equal(migrated.json().hasCover, true);
+    assert.equal(migrated.json().metadata.identity.novelPath, newNovelPath);
+    assert.deepEqual(migrated.json().metadata.chapters, { '1': 'Episode 1', '2': 'Episode 2', '3': 'Episode 3' });
+
+    assert.equal((await f.app.inject({ url: `/api/v1/works/${oldId}`, headers: f.headers })).statusCode, 404);
+    assert.equal((await f.app.inject({ url: `/api/v1/works/${newId}/cover`, headers: f.headers })).rawPayload.toString(), 'cover-bytes');
+
+    const ch1 = await f.app.inject({
+      url: `/api/v1/catalog/chapter?${new URLSearchParams({ pluginId: 'example', novelPath: newNovelPath, chapterPath: `${newNovelPath}/6393-ep-1` })}`,
+      headers: f.headers,
+    });
+    assert.equal(ch1.statusCode, 200, ch1.body);
+    assert.equal(ch1.json().manifest.identity.novelPath, newNovelPath);
+    assert.equal(ch1.json().manifest.identity.chapterPath, `${newNovelPath}/6393-ep-1`);
+
+    const ch2 = await f.app.inject({
+      url: `/api/v1/catalog/chapter?${new URLSearchParams({ pluginId: 'example', novelPath: newNovelPath, chapterPath: `${newNovelPath}/6393-ep-2` })}`,
+      headers: f.headers,
+    });
+    assert.equal(ch2.statusCode, 200, ch2.body);
+    assert.equal(await readFile(join(f.dataDir, 'contents/example/6393/1/content.html'), 'utf8'), '<p>chapter one</p>');
+    assert.equal(await readFile(join(f.dataDir, 'contents/example/6393/2/content.html'), 'utf8'), '<p>chapter two</p>');
+
+    const migratedOverride = await f.app.inject({ url: `/api/v1/works/${newId}/override`, headers: f.headers });
+    assert.equal(migratedOverride.statusCode, 200, migratedOverride.body);
+    assert.equal(migratedOverride.json().override.identity.novelPath, newNovelPath);
+    assert.equal(migratedOverride.json().override.fields.name.value, 'Custom Title');
+    assert.equal(JSON.parse(await readFile(join(f.dataDir, 'contents/example/6393/override.json'), 'utf8')).identity.novelPath, newNovelPath);
+
+    const readingRead = await f.app.inject({
+      method: 'POST', url: '/api/v1/reading-state/read', headers: f.headers, payload: { syncKey },
+    });
+    assert.equal(readingRead.statusCode, 200, readingRead.body);
+    assert.equal(readingRead.json().entries.length, 1);
+    assert.equal(readingRead.json().entries[0].novelPath, newNovelPath);
+    assert.equal(readingRead.json().entries[0].chapterPath, `${newNovelPath}/6393-ep-1`);
+
+    // Restarting the server preserves the migrated work, chapters, and override.
+    await f.app.close();
+    const restarted = await buildApp({ dataDir: f.dataDir, anonymousRead: false });
+    try {
+      assert.equal((await restarted.inject({ url: `/api/v1/works/${oldId}`, headers: f.headers })).statusCode, 404);
+      const afterRestartWork = await restarted.inject({ url: `/api/v1/works/${newId}`, headers: f.headers });
+      assert.equal(afterRestartWork.statusCode, 200, afterRestartWork.body);
+      const afterRestartCh1 = await restarted.inject({
+        url: `/api/v1/catalog/chapter?${new URLSearchParams({ pluginId: 'example', novelPath: newNovelPath, chapterPath: `${newNovelPath}/6393-ep-1` })}`,
+        headers: f.headers,
+      });
+      assert.equal(afterRestartCh1.statusCode, 200, afterRestartCh1.body);
+      const afterRestartOverride = await restarted.inject({ url: `/api/v1/works/${newId}/override`, headers: f.headers });
+      assert.equal(afterRestartOverride.statusCode, 200, afterRestartOverride.body);
+      assert.equal(afterRestartOverride.json().override.fields.name.value, 'Custom Title');
+    } finally {
+      await restarted.close();
+    }
+  } finally { await f.close(); }
+});

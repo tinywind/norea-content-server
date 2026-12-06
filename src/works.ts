@@ -14,6 +14,7 @@ import { assertExplicitMigrationRestore, deactivateWorkMigrationsForSource } fro
 import { readUserStateComposition } from './user-state.ts';
 import { mergeUserStateComposition } from './user-state-composition.ts';
 import { digest, recordEntry, validateStorageIdentity, type CatalogEntry } from './packages.ts';
+import { mergeReadingState, readingStateKey, type ReadingStateEntry } from './reading-state.ts';
 import { readVerifiedRegularFileSync } from './secure-files.ts';
 
 import { applyWorkOverrideToNovel, overrideCoverBytes, overrideCoverBytesForWork, parseWorkOverride, type WorkOverrideV1 } from './work-overrides.ts';
@@ -317,6 +318,178 @@ function assertSharedCompositionStorage(
   }
 }
 
+function rewriteChapterPathForNovelPath(chapterPath: string, oldNovelPath: string, newNovelPath: string): string {
+  const oldPrefix = oldNovelPath.endsWith('/') ? oldNovelPath : oldNovelPath + '/';
+  if (!chapterPath.startsWith(oldPrefix)) return chapterPath;
+  const nextPrefix = newNovelPath.endsWith('/') ? newNovelPath : newNovelPath + '/';
+  return nextPrefix + chapterPath.slice(oldPrefix.length);
+}
+
+function migrateWorkNovelPathInTx(
+  db: DatabaseSync,
+  dataDir: string,
+  oldWork: WorkEntry,
+  newWorkId: string,
+  directory: string,
+  metadata: NovelMetadataV1,
+): { overrideBackup?: { file: string; previous: Buffer | null } } {
+  const oldWorkId = oldWork.id;
+  const oldIdentity = oldWork.metadata.identity;
+  const newIdentity = metadata.identity;
+
+  const aliases = db.prepare('SELECT * FROM chapter_number_aliases WHERE work_id=?').all(oldWorkId) as unknown as {
+    work_id: string; from_number: string; to_number: string;
+    chapter_path: string; source_chapter_path: string; chapter_id: string; operation_id: string;
+  }[];
+  const aliasByOldChapterId = new Map(aliases.map(alias => [alias.chapter_id, alias]));
+
+  const chapterRows = db.prepare('SELECT id,entry,directory,path,deleted_at FROM chapters WHERE work_id=?').all(oldWorkId) as {
+    id: string; entry: string; directory: string; path: string | null; deleted_at: number | null;
+  }[];
+
+  for (const row of chapterRows) {
+    const oldEntry = JSON.parse(row.entry) as CatalogEntry;
+    const nextChapterPath = rewriteChapterPathForNovelPath(oldEntry.manifest.identity.chapterPath, oldIdentity.novelPath, newIdentity.novelPath);
+    const alias = aliasByOldChapterId.get(row.id);
+    const nextSourceChapterPath = alias
+      ? rewriteChapterPathForNovelPath(alias.source_chapter_path, oldIdentity.novelPath, newIdentity.novelPath)
+      : nextChapterPath;
+    const nextChapterId = digest(JSON.stringify([newIdentity.pluginId, newIdentity.novelPath, nextSourceChapterPath]));
+    const nextManifest = {
+      ...oldEntry.manifest,
+      identity: {
+        ...oldEntry.manifest.identity,
+        novelId: newIdentity.novelId,
+        novelPath: newIdentity.novelPath,
+        chapterPath: nextChapterPath,
+      },
+      novel: {
+        ...oldEntry.manifest.novel,
+        name: metadata.novel.name,
+        author: metadata.novel.author,
+        summary: metadata.novel.summary,
+      },
+    };
+    const nextEntry: CatalogEntry = {
+      ...oldEntry,
+      id: nextChapterId,
+      manifest: nextManifest,
+    };
+
+    const existingDigest = db.prepare(
+      'SELECT revision,storage_signature,body_sha256,body_bytes,payload_hash,inventory_json,updated_at FROM chapter_inventory_digests WHERE chapter_id=?',
+    ).get(row.id) as {
+      revision: string; storage_signature: string; body_sha256: string;
+      body_bytes: number; payload_hash: string; inventory_json: string; updated_at: number;
+    } | undefined;
+    const existingTombstone = db.prepare('SELECT sequence FROM chapter_tombstones WHERE chapter_id=?').get(row.id) as { sequence: number } | undefined;
+
+    db.prepare('DELETE FROM catalog_changes WHERE chapter_id=?').run(row.id);
+    db.prepare('DELETE FROM chapters WHERE id=?').run(row.id);
+    db.prepare('INSERT INTO chapters(id,work_id,entry,directory,path,deleted_at) VALUES(?,?,?,?,?,?)')
+      .run(nextChapterId, newWorkId, JSON.stringify(nextEntry), row.directory, row.path, row.deleted_at);
+    recordEntry(db, nextEntry);
+
+    if (existingDigest) {
+      db.prepare(
+        'INSERT INTO chapter_inventory_digests(chapter_id,revision,storage_signature,body_sha256,body_bytes,payload_hash,inventory_json,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+      ).run(
+        nextChapterId,
+        existingDigest.revision,
+        existingDigest.storage_signature,
+        existingDigest.body_sha256,
+        existingDigest.body_bytes,
+        existingDigest.payload_hash,
+        existingDigest.inventory_json,
+        existingDigest.updated_at,
+      );
+    }
+    if (existingTombstone) {
+      db.prepare('DELETE FROM chapter_tombstones WHERE chapter_id=?').run(row.id);
+      db.prepare('INSERT INTO chapter_tombstones(chapter_id,sequence) VALUES(?,?) ON CONFLICT(chapter_id) DO UPDATE SET sequence=MAX(chapter_tombstones.sequence,excluded.sequence)')
+        .run(nextChapterId, existingTombstone.sequence);
+    }
+  }
+
+  if (aliases.length > 0) {
+    db.prepare('DELETE FROM chapter_number_aliases WHERE work_id=?').run(oldWorkId);
+    for (const alias of aliases) {
+      const nextChapterPath = rewriteChapterPathForNovelPath(alias.chapter_path, oldIdentity.novelPath, newIdentity.novelPath);
+      const nextSourceChapterPath = rewriteChapterPathForNovelPath(alias.source_chapter_path, oldIdentity.novelPath, newIdentity.novelPath);
+      const nextChapterId = digest(JSON.stringify([newIdentity.pluginId, newIdentity.novelPath, nextSourceChapterPath]));
+      db.prepare(
+        'INSERT INTO chapter_number_aliases(work_id,from_number,to_number,chapter_path,source_chapter_path,chapter_id,operation_id) VALUES(?,?,?,?,?,?,?)',
+      ).run(newWorkId, alias.from_number, alias.to_number, nextChapterPath, nextSourceChapterPath, nextChapterId, alias.operation_id);
+    }
+  }
+  db.prepare('UPDATE chapter_number_reconciliations SET work_id=? WHERE work_id=?').run(newWorkId, oldWorkId);
+
+  let overrideBackup: { file: string; previous: Buffer | null } | undefined;
+  const overrideFile = join(dataDir, directory, 'override.json');
+  const existingOverrideRow = db.prepare('SELECT document FROM work_overrides WHERE work_id=?').get(oldWorkId) as { document: string } | undefined;
+  if (existingOverrideRow) {
+    const parsedOverride = parseWorkOverride(JSON.parse(existingOverrideRow.document));
+    const nextOverride: WorkOverrideV1 = { ...parsedOverride, identity: { ...newIdentity } };
+    const { revision } = db.prepare(
+      'INSERT INTO work_override_revision(singleton,revision) VALUES(1,1) ON CONFLICT(singleton) DO UPDATE SET revision=revision+1 RETURNING revision',
+    ).get() as { revision: number };
+    db.prepare('DELETE FROM work_overrides WHERE work_id=?').run(oldWorkId);
+    db.prepare('INSERT INTO work_overrides(work_id,revision,document) VALUES(?,?,?) ON CONFLICT(work_id) DO UPDATE SET revision=excluded.revision,document=excluded.document')
+      .run(newWorkId, revision, JSON.stringify(nextOverride));
+    const prevBytes = existsSync(overrideFile) ? readBytes(overrideFile, metadataByteLimit) : null;
+    overrideBackup = { file: overrideFile, previous: prevBytes };
+    atomicWrite(overrideFile, JSON.stringify(nextOverride, null, 2) + '\n');
+  } else if (existsSync(overrideFile)) {
+    try {
+      const prevBytes = readBytes(overrideFile, metadataByteLimit);
+      const parsedOverride = parseWorkOverride(JSON.parse(prevBytes.toString('utf8')));
+      if (parsedOverride.identity.pluginId === oldIdentity.pluginId &&
+          parsedOverride.identity.novelId === oldIdentity.novelId &&
+          parsedOverride.identity.novelPath === oldIdentity.novelPath) {
+        const nextOverride: WorkOverrideV1 = { ...parsedOverride, identity: { ...newIdentity } };
+        overrideBackup = { file: overrideFile, previous: prevBytes };
+        atomicWrite(overrideFile, JSON.stringify(nextOverride, null, 2) + '\n');
+      }
+    } catch { /* Leave unreadable or foreign sibling overrides untouched. */ }
+  }
+
+  const readingRows = db.prepare(
+    "SELECT sequence,profile_hash,entry_key,entry FROM reading_state_entries WHERE json_extract(entry,'$.pluginId')=? AND json_extract(entry,'$.novelPath')=?",
+  ).all(oldIdentity.pluginId, oldIdentity.novelPath) as { sequence: number; profile_hash: string; entry_key: string; entry: string }[];
+  for (const row of readingRows) {
+    try {
+      const parsed = JSON.parse(row.entry) as ReadingStateEntry;
+      const nextChapterPath = typeof parsed.chapterPath === 'string'
+        ? rewriteChapterPathForNovelPath(parsed.chapterPath, oldIdentity.novelPath, newIdentity.novelPath)
+        : parsed.chapterPath;
+      const updated: ReadingStateEntry = { ...parsed, novelPath: newIdentity.novelPath, chapterPath: nextChapterPath };
+      const nextKey = readingStateKey(updated);
+      if (nextKey === row.entry_key) {
+        db.prepare('UPDATE reading_state_entries SET entry=? WHERE sequence=?').run(JSON.stringify(updated), row.sequence);
+      } else {
+        const collision = db.prepare(
+          'SELECT sequence,entry FROM reading_state_entries WHERE profile_hash=? AND entry_key=?',
+        ).get(row.profile_hash, nextKey) as { sequence: number; entry: string } | undefined;
+        if (collision) {
+          const merged = mergeReadingState(JSON.parse(collision.entry) as ReadingStateEntry, updated);
+          db.prepare('UPDATE reading_state_entries SET entry=? WHERE sequence=?').run(JSON.stringify(merged), collision.sequence);
+          db.prepare('DELETE FROM reading_state_entries WHERE sequence=?').run(row.sequence);
+        } else {
+          db.prepare('UPDATE reading_state_entries SET entry_key=?,entry=? WHERE sequence=?').run(nextKey, JSON.stringify(updated), row.sequence);
+        }
+      }
+    } catch { /* Preserve malformed legacy entries verbatim. */ }
+  }
+
+  const folder = resolve(dataDir, directory);
+  db.prepare("DELETE FROM scan_checkpoints WHERE path=? OR substr(path,1,?)=?").run(folder, folder.length + 1, folder + sep);
+  db.prepare('DELETE FROM work_changes WHERE work_id=?').run(oldWorkId);
+  db.prepare('DELETE FROM works WHERE id=?').run(oldWorkId);
+  workStatCaches.get(db)?.delete(oldWorkId);
+
+  return { overrideBackup };
+}
+
 export function saveWork(db: DatabaseSync, dataDir: string, value: unknown, expectedId?: string, restore = false, restoreMigrationOperationId?: string): WorkEntry {
   const metadata = parseNovelMetadata(value); const id = metadataWorkId(metadata);
   if (metadata.identity.pluginId === 'local' || metadata.novel.isLocal ||
@@ -329,45 +502,93 @@ export function saveWork(db: DatabaseSync, dataDir: string, value: unknown, expe
   if (restore) assertExplicitMigrationRestore(db, id, restoreMigrationOperationId);
   if (!restore && db.prepare('SELECT 1 FROM work_tombstones WHERE work_id=? AND deleted=1').get(id)) throw problem(410, 'Work was deleted from the server');
   if (expectedId !== undefined && expectedId !== id) throw problem(400, 'Work identity does not match requested ID');
-  const directory = workDirectory(db, metadata);
-  const collision = db.prepare('SELECT id FROM works WHERE lower(directory)=lower(?) AND id<>?').get(directory, id);
-  if (collision) throw problem(409, 'Work directory is already assigned');
+  let directory = workDirectory(db, metadata);
+  const collision = db.prepare('SELECT id,directory,entry FROM works WHERE lower(directory)=lower(?) AND id<>?').get(directory, id) as { id: string; directory: string; entry: string } | undefined;
+  let migratedFrom: WorkEntry | undefined;
+  if (collision) {
+    const oldWork = JSON.parse(collision.entry) as WorkEntry;
+    const oldIdentity = oldWork.metadata.identity;
+    const sameSourceWork = oldIdentity.pluginId === metadata.identity.pluginId
+      && foldSourceId(oldIdentity.novelId) === foldSourceId(metadata.identity.novelId)
+      && oldIdentity.novelPath !== metadata.identity.novelPath
+      && !db.prepare('SELECT 1 FROM work_tombstones WHERE work_id=? AND deleted=1').get(oldWork.id);
+    if (!sameSourceWork) throw problem(409, 'Work directory is already assigned');
+    assertChapterNumberReconciliationReady(db, oldWork.id);
+    assertChapterNumberReconciliationReady(db, id);
+    metadata.identity.novelId = oldIdentity.novelId;
+    directory = collision.directory;
+    migratedFrom = oldWork;
+  }
   const file = join(dataDir, directory, 'novel.json');
   let current: unknown;
+  let previousNovelBytes: Buffer | null = null;
   if (existsSync(file)) {
     let stored: NovelMetadataV1;
     try {
-      current = JSON.parse(readBytes(file, metadataByteLimit).toString('utf8'));
+      previousNovelBytes = readBytes(file, metadataByteLimit);
+      current = JSON.parse(previousNovelBytes.toString('utf8'));
       stored = parseNovelMetadata(current);
       storedMetadata = stored;
     } catch { throw problem(409, 'Existing work metadata must be valid before it can be replaced'); }
-    if (metadataWorkId(stored) !== id || stored.identity.novelId !== metadata.identity.novelId) throw problem(409, 'Work directory belongs to another source identity');
+    const expectedStoredWorkId = migratedFrom ? migratedFrom.id : id;
+    if (metadataWorkId(stored) !== expectedStoredWorkId || stored.identity.novelId !== metadata.identity.novelId) {
+      throw problem(409, 'Work directory belongs to another source identity');
+    }
     if (stored.chapterComposition && (!metadata.chapterComposition ||
         stored.chapterComposition.updatedAt >= metadata.chapterComposition.updatedAt)) {
       metadata.chapterComposition = stored.chapterComposition;
     }
     metadata.chapters = metadata.chapterComposition ? chapterCompositionCatalog(metadata.chapterComposition) : { ...stored.chapters, ...metadata.chapters };
   }
-  if (sharedComposition) {
+  const persistWork = (): WorkEntry => {
+    let overrideBackup: { file: string; previous: Buffer | null } | undefined;
+    let wroteNovelFile = false;
     try {
-      let combined = sharedComposition;
-      const snapshots = [storedMetadata?.chapterComposition, incomingComposition]
-        .filter((document): document is ChapterCompositionV1 => document !== undefined)
-        .sort((left, right) => left.updatedAt - right.updatedAt);
-      for (const snapshot of snapshots) {
-        combined = mergeUserStateComposition(combined, snapshot, { pluginId: metadata.identity.pluginId, sourceNovelId: metadata.identity.novelId });
-      }
-      assertSharedCompositionStorage(db, dataDir, directory, metadata.identity, storedMetadata?.chapterComposition, combined);
-      metadata.chapterComposition = combined;
+      return transaction(db, () => {
+        if (migratedFrom) {
+          ({ overrideBackup } = migrateWorkNovelPathInTx(db, dataDir, migratedFrom, id, directory, metadata));
+        }
+        if (sharedComposition) {
+          try {
+            let combined = sharedComposition;
+            const snapshots = [storedMetadata?.chapterComposition, incomingComposition]
+              .filter((document): document is ChapterCompositionV1 => document !== undefined)
+              .sort((left, right) => left.updatedAt - right.updatedAt);
+            for (const snapshot of snapshots) {
+              combined = mergeUserStateComposition(combined, snapshot, { pluginId: metadata.identity.pluginId, sourceNovelId: metadata.identity.novelId });
+            }
+            assertSharedCompositionStorage(db, dataDir, directory, metadata.identity, storedMetadata?.chapterComposition, combined);
+            metadata.chapterComposition = combined;
+          } catch (error) {
+            if ((error as { statusCode?: number }).statusCode) throw error;
+            throw problem(409, 'Shared composition cannot safely overlay this metadata: ' + (error as Error).message);
+          }
+        }
+        metadata.chapters = metadata.chapterComposition ? chapterCompositionCatalog(metadata.chapterComposition) : canonicalWorkChapters(db, metadata.identity, metadata.chapters);
+        parseNovelMetadata(metadata);
+        if (current === undefined || canonicalize(current) !== canonicalize(metadata)) {
+          atomicWrite(file, JSON.stringify(metadata, null, 2) + '\n');
+          wroteNovelFile = true;
+        }
+        return cacheWork(db, dataDir, directory, metadata, restore, restoreMigrationOperationId);
+      });
     } catch (error) {
-      if ((error as { statusCode?: number }).statusCode) throw error;
-      throw problem(409, 'Shared composition cannot safely overlay this metadata: ' + (error as Error).message);
+      if (wroteNovelFile) {
+        try {
+          if (previousNovelBytes !== null) atomicWrite(file, previousNovelBytes);
+          else rmSync(file, { force: true });
+        } catch { /* Best-effort file restore on failed transaction. */ }
+      }
+      if (overrideBackup) {
+        try {
+          if (overrideBackup.previous !== null) atomicWrite(overrideBackup.file, overrideBackup.previous);
+          else rmSync(overrideBackup.file, { force: true });
+        } catch { /* Best-effort override restore on failed transaction. */ }
+      }
+      throw error;
     }
-  }
-  metadata.chapters = metadata.chapterComposition ? chapterCompositionCatalog(metadata.chapterComposition) : canonicalWorkChapters(db, metadata.identity, metadata.chapters);
-  parseNovelMetadata(metadata);
-  if (current === undefined || canonicalize(current) !== canonicalize(metadata)) atomicWrite(file, JSON.stringify(metadata, null, 2) + '\n');
-  return cacheWork(db, dataDir, directory, metadata, restore, restoreMigrationOperationId);
+  };
+  return persistWork();
 }
 
 export function slimDeletedWorkEntry(existing: WorkEntry, sequence: number): WorkEntry {

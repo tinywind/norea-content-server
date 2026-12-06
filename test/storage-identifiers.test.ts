@@ -67,8 +67,9 @@ test('unsafe, missing, changed, and conflicting source IDs cannot replace work f
     }
     assert.equal((await f.put({ ...metadata(), identity: { ...identity, novelId: 'changed' } })).statusCode, 409);
     const otherPath = '/books/different';
-    assert.equal((await f.put({ ...metadata(), identity: { ...identity, novelPath: otherPath } }, digest(JSON.stringify(['example', otherPath])))).statusCode, 409);
-    assert.deepEqual(JSON.parse(await readFile(join(f.dataDir, 'contents/example/source-book-42/novel.json'), 'utf8')).identity, identity);
+    const migrated = await f.put({ ...metadata(), identity: { ...identity, novelPath: otherPath } }, digest(JSON.stringify(['example', otherPath])));
+    assert.equal(migrated.statusCode, 200, migrated.body);
+    assert.deepEqual(JSON.parse(await readFile(join(f.dataDir, 'contents/example/source-book-42/novel.json'), 'utf8')).identity, { ...identity, novelPath: otherPath });
     const unindexed = join(f.dataDir, 'contents/example/unindexed');
     await mkdir(unindexed);
     const original = { ...metadata(), identity: { ...identity, novelId: 'unindexed', novelPath: '/original' } };
