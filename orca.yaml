@@ -1,0 +1,95 @@
+# Orca worktree lifecycle hooks (only used when opened in Orca).
+scripts:
+  setup: |
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    main_root="${ORCA_ROOT_PATH:-$(git worktree list --porcelain | sed -n '1s/^worktree //p' || true)}"
+    main_root="${main_root%$'\r'}"
+    if [[ -n "$main_root" && -d "$main_root" ]]; then
+      main_root="$(cd "$main_root" && pwd -P)"
+    else
+      main_root=""
+    fi
+
+    if [[ -n "$main_root" && "$main_root" != "$(pwd -P)" ]]; then
+      if [[ ! -f .env && -f "$main_root/.env" ]]; then
+        cp -p -- "$main_root/.env" .env
+      fi
+    fi
+
+    if sort -V </dev/null >/dev/null 2>&1; then
+      version_sort() { LC_ALL=C sort -V; }
+    else
+      version_sort() { LC_ALL=C sort; }
+    fi
+
+    node_meets_minimum() {
+      local version major
+      version="$("$1" -v 2>/dev/null || true)"
+      version="${version%$'\r'}"
+      version="${version#v}"
+      major="${version%%.*}"
+      [[ "$major" =~ ^[0-9]+$ ]] && ((major >= 24))
+    }
+
+    resolve_node_dir() {
+      local current_node
+      if current_node="$(command -v node 2>/dev/null || true)" && [[ -x "$current_node" ]]; then
+        if node_meets_minimum "$current_node"; then
+          dirname "$current_node"
+          return 0
+        fi
+      fi
+      if [[ -d "${HOME:-}/.nvm/versions/node" ]]; then
+        local nvm_node
+        nvm_node="$(
+          for candidate in "${HOME}/.nvm/versions/node"/v*/bin/node; do
+            if [[ -x "$candidate" ]] && node_meets_minimum "$candidate"; then
+              printf '%s\n' "$candidate"
+            fi
+          done | version_sort | tail -n 1 || true
+        )"
+        if [[ -n "$nvm_node" ]]; then
+          dirname "$nvm_node"
+          return 0
+        fi
+      fi
+      return 1
+    }
+
+    if node_dir="$(resolve_node_dir || true)" && [[ -n "$node_dir" ]]; then
+      export PATH="$node_dir:$PATH"
+    else
+      printf '%s\n' "Node.js 24+ is required to set up this workspace." >&2
+      exit 1
+    fi
+
+    if ! command -v pnpm >/dev/null 2>&1 && [[ -d "${HOME:-}/.local/share/pnpm" ]]; then
+      export PATH="${HOME}/.local/share/pnpm:$PATH"
+    fi
+
+    if ! command -v pnpm >/dev/null 2>&1 && [[ -d "${HOME:-}/.nvm/versions/node" ]]; then
+      nvm_pnpm="$(
+        for candidate in "${HOME}/.nvm/versions/node"/*/bin/pnpm; do
+          if [[ -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+          fi
+        done | version_sort | tail -n 1 || true
+      )"
+      if [[ -n "$nvm_pnpm" ]]; then
+        export PATH="$PATH:$(dirname "$nvm_pnpm")"
+      fi
+    fi
+
+    if command -v pnpm >/dev/null 2>&1; then
+      pnpm_cmd=(pnpm)
+    elif command -v corepack >/dev/null 2>&1; then
+      pnpm_cmd=(corepack pnpm)
+    else
+      printf '%s\n' "pnpm (or corepack) is required to set up this workspace." >&2
+      exit 1
+    fi
+
+    "${pnpm_cmd[@]}" install --frozen-lockfile
+    "${pnpm_cmd[@]}" run build
