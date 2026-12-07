@@ -17,8 +17,11 @@ validation, smoke tests, and registry verification inside official Docker Hub
 containers (`node:24-trixie-slim` with `pnpm 11.25.0` and a frozen lockfile,
 plus `python:3.14-slim` for archive verification) rather than host-installed
 runtimes.
-The first job runs type checks, the complete server test suite, and the console
-build. It then builds one `linux/amd64` image from the exact Git commit, loads
+The first job runs the push verification gate (`pnpm run verify:push`: type
+checks, icon asset check, console build, and fast unit tests). Run
+`pnpm run verify:full` locally when exercising the complete integration, E2E
+retention, migration, recovery, and DOM suites. It then builds one
+`linux/amd64` image from the exact Git commit, loads
 that image, and starts a disposable container with temporary empty storage.
 Smoke checks cover protocol/reading-state capabilities, the console HTML, and
 the compiled console JavaScript. Production data is never mounted in CI.

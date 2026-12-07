@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -17,6 +17,16 @@ let compiledAdminDir = '';
 let compiledAdminJsUrl = '';
 
 before(async () => {
+  if (process.env.NOREA_REUSE_WEBDIST === '1') {
+    const prebuiltPath = join(projectRoot, 'webdist', 'admin.js');
+    try {
+      await access(prebuiltPath);
+      compiledAdminJsUrl = pathToFileURL(prebuiltPath).href;
+      return;
+    } catch {
+      // Fall back to compiling into a temporary directory if webdist/admin.js is absent.
+    }
+  }
   compiledAdminDir = await mkdtemp(join(tmpdir(), 'norea-admin-web-'));
   const tscBin = join(projectRoot, 'node_modules', '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc');
   await execFileAsync(tscBin, ['-p', 'tsconfig.web.json', '--outDir', compiledAdminDir], { cwd: projectRoot });

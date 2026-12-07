@@ -3,8 +3,10 @@
 These checks use isolated fixture data. They do not migrate an existing database
 or deploy the service. The Linux checks use Node.js 24; Windows was not exercised.
 
-Run `pnpm install --frozen-lockfile`, `pnpm typecheck`, `pnpm test`, `pnpm build`,
-and `pnpm audit`. The test suite includes the following boundaries:
+Run `pnpm install --frozen-lockfile`, `pnpm run verify:full` (or
+`pnpm run verify:push` for the fast unit gate; `pnpm typecheck`, `pnpm test`,
+and `pnpm build` also remain available), and `pnpm audit`. The test suite
+includes the following boundaries:
 
 | Boundary | Evidence |
 | --- | --- |

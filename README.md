@@ -131,13 +131,19 @@ See:
 
 ## Development
 
+- Fast push/deploy gate (typecheck, icon check, console build, and fast unit tests):
+
 ```bash
-pnpm tsc
-pnpm test
-pnpm build
+pnpm run verify:push
 ```
 
-Run focused tests while iterating, then the full suite before release changes.
+- Full verification (reuses the single console build and runs both unit and integration/E2E/retention/migration/recovery/DOM suites):
+
+```bash
+pnpm run verify:full
+```
+
+Aliases `pnpm run verify-push`, `pnpm run verify-full`, `pnpm run verify`, and individual commands (`pnpm typecheck`, `pnpm run test:unit`, `pnpm run test:integration`, `pnpm test`, `pnpm build`) remain available. Run `verify:push` while iterating and `verify:full` before release changes.
 The OpenAPI document, tests, and current topical docs are the contract; historical
 implementation plans and one-off verification reports are intentionally not kept
 in the repository.

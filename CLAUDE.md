@@ -3,7 +3,7 @@
 The user has authorized the complete publish-and-deploy workflow. Whenever this
 content server changes, finish the following steps before reporting completion:
 
-1. Implement the change and pass the relevant tests, type checks, and build.
+1. Implement the change and pass `pnpm run verify:push` (fast push gate: type checks, icon asset check, console build, and fast unit tests). Run `pnpm run verify:full` (or `pnpm run verify`) before release or storage/migration changes to include all integration, E2E retention, migration, recovery, and DOM suites.
 2. Commit and push the tested source changes to the repository.
 3. Wait for `.github/workflows/docker-publish.yml` to validate that exact commit
    and publish its smoke-tested image to Docker Hub. Use the successful run's

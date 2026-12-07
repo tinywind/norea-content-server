@@ -8,9 +8,16 @@
   },
   "scripts": {
     "start": "node src/main.ts",
-    "test": "tsc -p tsconfig.web.json && node --test test/*.test.ts",
+    "test": "pnpm run build && node scripts/run-tests.mjs all --reuse-webdist",
+    "test:unit": "node scripts/run-tests.mjs unit",
+    "test:integration": "pnpm run build && node scripts/run-tests.mjs integration --reuse-webdist",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "build": "tsc -p tsconfig.web.json",
+    "verify": "pnpm run verify:full",
+    "verify:push": "pnpm run typecheck && pnpm run icons:check && pnpm run build && pnpm run test:unit",
+    "verify:full": "pnpm run verify:push && node scripts/run-tests.mjs integration --reuse-webdist",
+    "verify-push": "pnpm run verify:push",
+    "verify-full": "pnpm run verify:full",
     "icons:generate": "node scripts/icons.mjs --generate",
     "icons:check": "node scripts/icons.mjs"
   },
