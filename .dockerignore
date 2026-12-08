@@ -1,6 +1,12 @@
 .git
+.github
 .tmp
+.serena
 data
+docs
 node_modules
+webdist
 .env
+.env.*
+*.log
 test
