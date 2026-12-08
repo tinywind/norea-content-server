@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:26-alpine AS pnpm-base
+FROM node:26-trixie-slim AS pnpm-base
 WORKDIR /app
 ENV PNPM_STORE_DIR=/root/.local/share/pnpm/store
 RUN --mount=type=cache,target=/root/.npm \
@@ -18,10 +18,13 @@ COPY tsconfig.web.json ./
 COPY web ./web
 RUN pnpm build && chmod -R u+rX /app/web /app/webdist
 
-FROM node:26-alpine
+FROM node:26-trixie-slim
 WORKDIR /app
-RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
-    ln -s /var/cache/apk /etc/apk/cache && apk update && apk upgrade
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends
 RUN mkdir -p /data/contents /data/staging && chown -R node:node /data
 COPY --chown=node:node package.json ./
 COPY --from=prod-deps --chown=node:node /app/node_modules ./node_modules

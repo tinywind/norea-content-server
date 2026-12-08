@@ -14,8 +14,8 @@ branch such as `0.2` or `0.3`. Dependabot changes are validated by the pull-requ
 event, and manual runs on Dependabot branches also validate only.
 The workflow uses GitHub-hosted Ubuntu runners and executes Node.js/pnpm
 validation, smoke tests, and registry verification inside official Docker Hub
-containers (`node:24-trixie-slim` with `pnpm 11.25.0` and a frozen lockfile,
-plus `python:3.14-slim` for archive verification) rather than host-installed
+containers (`node:26-trixie-slim` with `pnpm 11.25.0` and a frozen lockfile,
+plus `python:3.14-slim-trixie` for archive verification) rather than host-installed
 runtimes.
 The first job runs the push verification gate (`pnpm run verify:push`: type
 checks, icon asset check, console build, and fast unit tests). Run
