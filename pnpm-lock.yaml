@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@fastify/compress':
-        specifier: ^9.3.0
-        version: 9.3.0
+        specifier: ^9.3.1
+        version: 9.3.1
       '@fastify/multipart':
         specifier: ^10.1.9
         version: 10.1.9
@@ -60,8 +60,8 @@ packages:
   '@fastify/busboy@3.2.4':
     resolution: {integrity: sha512-lQS8xcXT54rdJb+wlG/Q7SMSdtkZEpLPHooSDUZyyZm9LJD7X1kONPhVoPaHq+dsPtWUGGLIz9gBNhs9qKbylw==}
 
-  '@fastify/compress@9.3.0':
-    resolution: {integrity: sha512-vvm+933zsfsnw7nKsy2GWyix54k7aq3j+9EkwfH6ncngt+DUt5tgVQ/uH07/JrbOWXt1mjADjZ5MbKKwu1xhmA==}
+  '@fastify/compress@9.3.1':
+    resolution: {integrity: sha512-xEjBCGneDI9unbs4dSU+S00/62huhd+I1C0WZaMnLIw6tkT/pdaYIaUEh6VhU81htFkMqZG4QqZgQn+Ngibpzw==}
 
   '@fastify/deepmerge@3.2.4':
     resolution: {integrity: sha512-kc8GQq5gX9RRhw0rov3DMrN8wS8yRlxJRdDzsYwwdBV/wazuVgc/1K7CKL90tlvu3RlHan6Y0R0aE3nJtBz2eQ==}
@@ -441,7 +441,7 @@ snapshots:
 
   '@fastify/busboy@3.2.4': {}
 
-  '@fastify/compress@9.3.0':
+  '@fastify/compress@9.3.1':
     dependencies:
       '@fastify/accept-negotiator': 2.1.2
       fastify-plugin: 6.0.1
