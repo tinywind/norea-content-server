@@ -464,3 +464,247 @@ test('filters catalog works and facets by canonical status, user categories, unc
     ]);
   } finally { await f.close(); }
 });
+
+test('supports tagMatch=and|or filtering, OR-mode facet counts, validation, and OpenAPI schema', async () => {
+  const f = await fixture(true);
+  try {
+    const mk = (pluginId: string, name: string, status: NovelMetadataV1['novel']['status'], genres: string | null): NovelMetadataV1 => ({
+      ...metadata(pluginId, name),
+      novel: { ...metadata(pluginId, name).novel, status, genres },
+    });
+    const alpha = mk('source-a', 'Alpha', 'Ongoing', 'Fantasy, Action, #Magic');
+    const beta = mk('source-a', 'Beta', 'Completed', 'Fantasy | Drama');
+    const gamma = mk('source-b', 'Gamma', 'On Hiatus', 'Drama, Sci-Fi');
+    const delta = mk('source-b', 'Delta', 'Cancelled', null);
+    const epsilon = mk('source-b', 'Epsilon', null, 'Action');
+    const zeta = mk('source-b', 'Zeta', 'Completed', null);
+    for (const work of [alpha, beta, gamma, delta, epsilon, zeta]) await f.putWork(work);
+
+    const deltaId = digest(JSON.stringify([delta.identity.pluginId, delta.identity.novelPath]));
+    const overrideRes = await f.app.inject({
+      method: 'PUT',
+      url: `/api/v1/works/${deltaId}/override`,
+      headers: f.headers,
+      payload: { schemaVersion: 1, identity: delta.identity, fields: { genres: { value: 'Fantasy, Mystery', updatedAt: 100 } } },
+    });
+    assert.equal(overrideRes.statusCode, 200, overrideRes.body);
+
+    const workspace = (await f.app.inject({ url: '/api/v1/user-state', headers: f.headers })).json() as { workspaceId: string; epoch: string };
+    const merge = async (operations: unknown[]) => {
+      const response = await f.app.inject({
+        method: 'POST',
+        url: '/api/v1/user-state/merge',
+        headers: f.headers,
+        payload: { workspaceId: workspace.workspaceId, epoch: workspace.epoch, operations },
+      });
+      assert.equal(response.statusCode, 200, response.body);
+      return response.json();
+    };
+    await merge([
+      { operationId: 'cat-reading', entity: { kind: 'category', categoryId: 'cat-reading' }, baseRevision: 0, value: { name: 'Reading', sort: 0, deleted: false } },
+      { operationId: 'cat-done', entity: { kind: 'category', categoryId: 'cat-done' }, baseRevision: 0, value: { name: 'Done', sort: 1, deleted: false } },
+      { operationId: 'cat-empty', entity: { kind: 'category', categoryId: 'cat-empty' }, baseRevision: 0, value: { name: 'Empty', sort: 2, deleted: false } },
+    ]);
+    await merge([
+      { operationId: 'm-alpha-reading', entity: { kind: 'membership', work: { pluginId: 'source-a', sourceNovelId: 'Alpha', novelPath: '/books/Alpha', name: 'Alpha' }, categoryId: 'cat-reading' }, baseRevision: 0, value: { included: true } },
+      { operationId: 'm-alpha-done', entity: { kind: 'membership', work: { pluginId: 'source-a', sourceNovelId: 'Alpha', novelPath: '/books/Alpha', name: 'Alpha' }, categoryId: 'cat-done' }, baseRevision: 0, value: { included: true } },
+      { operationId: 'm-beta-done', entity: { kind: 'membership', work: { pluginId: 'source-a', sourceNovelId: 'Beta', novelPath: '/books/Beta', name: 'Beta' }, categoryId: 'cat-done' }, baseRevision: 0, value: { included: true } },
+    ]);
+
+    const workNames = async (query: string, auth = true) => {
+      const url = query ? `/api/v1/catalog/works?${query}` : '/api/v1/catalog/works';
+      const response = await f.app.inject({ url, ...(auth ? { headers: f.headers } : {}) });
+      assert.equal(response.statusCode, 200, response.body);
+      const page = response.json();
+      assert.equal(page.total, page.items.length);
+      return page.items.map((item: { novel: { name: string } }) => item.novel.name);
+    };
+    const getFilters = async (query: string, auth = true) => {
+      const url = query ? `/api/v1/catalog/filters?${query}` : '/api/v1/catalog/filters';
+      const response = await f.app.inject({ url, ...(auth ? { headers: f.headers } : {}) });
+      assert.equal(response.statusCode, 200, response.body);
+      return response.json();
+    };
+
+    const allWorkNames = ['Alpha', 'Beta', 'Delta', 'Epsilon', 'Gamma', 'Zeta'];
+    const allTags = [
+      { tag: 'Fantasy', workCount: 3 },
+      { tag: 'Action', workCount: 2 },
+      { tag: 'Drama', workCount: 2 },
+      { tag: 'Magic', workCount: 1 },
+      { tag: 'Mystery', workCount: 1 },
+      { tag: 'Sci-Fi', workCount: 1 },
+    ];
+
+    // Empty tag selection behaves identically across omitted, and, and or (including tagless works).
+    assert.deepEqual(await workNames(''), allWorkNames);
+    assert.deepEqual(await workNames('tagMatch=and'), allWorkNames);
+    assert.deepEqual(await workNames('tagMatch=or'), allWorkNames);
+    assert.deepEqual(await workNames('tag=%23&tagMatch=or'), allWorkNames);
+    const baselineFilters = await getFilters('');
+    assert.deepEqual(await getFilters('tagMatch=and'), baselineFilters);
+    assert.deepEqual(await getFilters('tagMatch=or'), baselineFilters);
+
+    // Single tag selection returns identical works for omitted, and, and or, while OR keeps all in-scope tags selectable.
+    assert.deepEqual(await workNames('tag=fantasy'), ['Alpha', 'Beta', 'Delta']);
+    assert.deepEqual(await workNames('tag=fantasy&tagMatch=and'), ['Alpha', 'Beta', 'Delta']);
+    assert.deepEqual(await workNames('tag=fantasy&tagMatch=or'), ['Alpha', 'Beta', 'Delta']);
+    assert.deepEqual(await workNames('tag=%23MYSTERY&tagMatch=or'), ['Delta']);
+
+    const singleAndFilters = await getFilters('tag=fantasy&tagMatch=and');
+    assert.deepEqual(singleAndFilters, await getFilters('tag=fantasy'));
+    assert.deepEqual(singleAndFilters.tags, [
+      { tag: 'Fantasy', workCount: 3 },
+      { tag: 'Action', workCount: 1 },
+      { tag: 'Drama', workCount: 1 },
+      { tag: 'Magic', workCount: 1 },
+      { tag: 'Mystery', workCount: 1 },
+    ]);
+    const singleOrFilters = await getFilters('tag=fantasy&tagMatch=or');
+    assert.deepEqual(singleOrFilters.sources, singleAndFilters.sources);
+    assert.deepEqual(singleOrFilters.statuses, singleAndFilters.statuses);
+    assert.deepEqual(singleOrFilters.categories, singleAndFilters.categories);
+    assert.equal(singleOrFilters.uncategorizedCount, singleAndFilters.uncategorizedCount);
+    assert.deepEqual(singleOrFilters.tags, allTags);
+
+    // Multiple disjoint tags: AND returns empty, OR returns union and preserves all in-scope tags in facets.
+    assert.deepEqual(await workNames('tag=magic&tag=sci-fi'), []);
+    assert.deepEqual(await workNames('tag=magic&tag=sci-fi&tagMatch=and'), []);
+    assert.deepEqual(await workNames('tag=magic&tag=sci-fi&tagMatch=or'), ['Alpha', 'Gamma']);
+    assert.deepEqual(await workNames('tag=%23MAGIC&tag=SCI-FI&tagMatch=or'), ['Alpha', 'Gamma']);
+
+    const disjointAndFilters = await getFilters('tag=magic&tag=sci-fi&tagMatch=and');
+    assert.deepEqual(disjointAndFilters, await getFilters('tag=magic&tag=sci-fi'));
+    assert.deepEqual(disjointAndFilters.sources, []);
+    assert.deepEqual(disjointAndFilters.statuses, []);
+    assert.deepEqual(disjointAndFilters.categories, [
+      { id: 'cat-reading', name: 'Reading', workCount: 0 },
+      { id: 'cat-done', name: 'Done', workCount: 0 },
+      { id: 'cat-empty', name: 'Empty', workCount: 0 },
+    ]);
+    assert.equal(disjointAndFilters.uncategorizedCount, 0);
+    assert.deepEqual(disjointAndFilters.tags, []);
+
+    const disjointOrFilters = await getFilters('tag=magic&tag=sci-fi&tagMatch=or');
+    assert.deepEqual(disjointOrFilters.sources, [
+      { id: 'source-a', workCount: 1 },
+      { id: 'source-b', workCount: 1 },
+    ]);
+    assert.deepEqual(disjointOrFilters.statuses, [
+      { status: 'Ongoing', workCount: 1 },
+      { status: 'On Hiatus', workCount: 1 },
+    ]);
+    assert.deepEqual(disjointOrFilters.categories, [
+      { id: 'cat-reading', name: 'Reading', workCount: 1 },
+      { id: 'cat-done', name: 'Done', workCount: 1 },
+      { id: 'cat-empty', name: 'Empty', workCount: 0 },
+    ]);
+    assert.equal(disjointOrFilters.uncategorizedCount, 1);
+    assert.deepEqual(disjointOrFilters.tags, allTags);
+
+    // Multiple overlapping tags and pagination in OR mode.
+    assert.deepEqual(await workNames('tag=fantasy&tag=action'), ['Alpha']);
+    assert.deepEqual(await workNames('tag=fantasy&tag=action&tagMatch=and'), ['Alpha']);
+    assert.deepEqual(await workNames('tag=fantasy&tag=action&tagMatch=or'), ['Alpha', 'Beta', 'Delta', 'Epsilon']);
+    const pagedOr = (await f.app.inject({
+      url: '/api/v1/catalog/works?tag=fantasy&tag=action&tagMatch=or&offset=1&limit=2',
+      headers: f.headers,
+    })).json();
+    assert.equal(pagedOr.total, 4);
+    assert.equal(pagedOr.hasMore, true);
+    assert.deepEqual(pagedOr.items.map((item: { novel: { name: string } }) => item.novel.name), ['Beta', 'Delta']);
+
+    // OR mode tag facet counts still respect non-tag scope filters (status, source, category, q).
+    const statusScopedOr = await getFilters('tag=magic&tag=mystery&tagMatch=or&status=Ongoing');
+    assert.deepEqual(statusScopedOr.sources, [{ id: 'source-a', workCount: 1 }]);
+    assert.deepEqual(statusScopedOr.statuses, [
+      { status: 'Ongoing', workCount: 1 },
+      { status: 'Cancelled', workCount: 1 },
+    ]);
+    assert.deepEqual(statusScopedOr.categories, [
+      { id: 'cat-reading', name: 'Reading', workCount: 1 },
+      { id: 'cat-done', name: 'Done', workCount: 1 },
+      { id: 'cat-empty', name: 'Empty', workCount: 0 },
+    ]);
+    assert.equal(statusScopedOr.uncategorizedCount, 0);
+    assert.deepEqual(statusScopedOr.tags, [
+      { tag: 'Action', workCount: 2 },
+      { tag: 'Fantasy', workCount: 1 },
+      { tag: 'Magic', workCount: 1 },
+    ]);
+
+    const sourceScopedOr = await getFilters('tag=fantasy&tag=action&tagMatch=or&source=source-b');
+    assert.deepEqual(sourceScopedOr.sources, [
+      { id: 'source-a', workCount: 2 },
+      { id: 'source-b', workCount: 2 },
+    ]);
+    assert.deepEqual(sourceScopedOr.statuses, [
+      { status: 'Ongoing', workCount: 1 },
+      { status: 'Cancelled', workCount: 1 },
+    ]);
+    assert.equal(sourceScopedOr.uncategorizedCount, 2);
+    assert.deepEqual(sourceScopedOr.tags, [
+      { tag: 'Action', workCount: 1 },
+      { tag: 'Drama', workCount: 1 },
+      { tag: 'Fantasy', workCount: 1 },
+      { tag: 'Mystery', workCount: 1 },
+      { tag: 'Sci-Fi', workCount: 1 },
+    ]);
+
+    const categoryScopedOr = await getFilters('tag=magic&tagMatch=or&category=cat-done');
+    assert.deepEqual(categoryScopedOr.categories, [
+      { id: 'cat-reading', name: 'Reading', workCount: 1 },
+      { id: 'cat-done', name: 'Done', workCount: 1 },
+      { id: 'cat-empty', name: 'Empty', workCount: 0 },
+    ]);
+    assert.equal(categoryScopedOr.uncategorizedCount, 0);
+    assert.deepEqual(categoryScopedOr.tags, [
+      { tag: 'Fantasy', workCount: 2 },
+      { tag: 'Action', workCount: 1 },
+      { tag: 'Drama', workCount: 1 },
+      { tag: 'Magic', workCount: 1 },
+    ]);
+
+    const qScopedOr = await getFilters('tag=mystery&tagMatch=or&q=a');
+    assert.deepEqual(qScopedOr.tags, [
+      { tag: 'Fantasy', workCount: 3 },
+      { tag: 'Drama', workCount: 2 },
+      { tag: 'Action', workCount: 1 },
+      { tag: 'Magic', workCount: 1 },
+      { tag: 'Mystery', workCount: 1 },
+      { tag: 'Sci-Fi', workCount: 1 },
+    ]);
+
+    // Anonymous requests work with tagMatch=or while omitting private categories.
+    assert.deepEqual(await workNames('tag=fantasy&tag=sci-fi&tagMatch=or', false), ['Alpha', 'Beta', 'Delta', 'Gamma']);
+    const anonOrFilters = await getFilters('tag=fantasy&tag=sci-fi&tagMatch=or', false);
+    assert.deepEqual(anonOrFilters.categories, []);
+    assert.equal(anonOrFilters.uncategorizedCount, 0);
+    assert.deepEqual(anonOrFilters.tags, allTags);
+
+    // Invalid tagMatch values and unknown query keys are rejected cleanly with 400 on both endpoints.
+    const invalidQueries = [
+      'tagMatch=invalid',
+      'tagMatch=OR',
+      'tagMatch=AND',
+      'tagMatch=',
+      'tagMatch=xor',
+      'tagMatch=and&tagMatch=or',
+      'tagMatch=or&tagMatch=or',
+      'tagMode=or',
+    ];
+    for (const bad of invalidQueries) {
+      assert.equal((await f.app.inject({ url: `/api/v1/catalog/works?${bad}`, headers: f.headers })).statusCode, 400, `works?${bad}`);
+      assert.equal((await f.app.inject({ url: `/api/v1/catalog/filters?${bad}`, headers: f.headers })).statusCode, 400, `filters?${bad}`);
+    }
+
+    // OpenAPI exposes tagMatch with enum and default on both catalog endpoints.
+    const openapi = (await f.app.inject('/api/v1/openapi.json')).json();
+    for (const path of ['/api/v1/catalog/works', '/api/v1/catalog/filters']) {
+      const param = openapi.paths[path].get.parameters.find((entry: { name: string }) => entry.name === 'tagMatch');
+      assert.ok(param, `${path} missing tagMatch OpenAPI parameter`);
+      assert.deepEqual(param.schema.enum, ['and', 'or']);
+      assert.equal(param.schema.default, 'and');
+    }
+  } finally { await f.close(); }
+});

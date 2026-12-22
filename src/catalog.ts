@@ -87,6 +87,9 @@ const tagFilterSchema = {
     { type: 'array', items: { type: 'string', minLength: 1, maxLength: 500 }, maxItems: 64 },
   ],
 };
+const TAG_MATCH_MODES = ['and', 'or'] as const;
+type TagMatchMode = (typeof TAG_MATCH_MODES)[number];
+const tagMatchSchema = { type: 'string', enum: [...TAG_MATCH_MODES], default: 'and' };
 const catalogFilterQuerystringProperties = {
   q: { type: 'string', maxLength: 500 },
   source: identityText,
@@ -94,6 +97,7 @@ const catalogFilterQuerystringProperties = {
   category: categoryFilterSchema,
   uncategorized: { type: 'boolean' },
   tag: tagFilterSchema,
+  tagMatch: tagMatchSchema,
 };
 
 interface CatalogFilterQuery {
@@ -103,6 +107,7 @@ interface CatalogFilterQuery {
   category?: string | string[];
   uncategorized?: boolean;
   tag?: string | string[];
+  tagMatch?: TagMatchMode;
 }
 
 function toStringList<T extends string>(value?: T | T[]): T[] {
@@ -222,6 +227,7 @@ function parseCatalogFilters(query: CatalogFilterQuery) {
       tagKeys.push(key);
     }
   }
+  const tagMatch: TagMatchMode = query.tagMatch ?? 'and';
   return {
     q: query.q,
     source: query.source,
@@ -229,6 +235,7 @@ function parseCatalogFilters(query: CatalogFilterQuery) {
     categories,
     uncategorized,
     tagKeys,
+    tagMatch,
   };
 }
 
@@ -245,7 +252,18 @@ function matchesCategoryFilter(
   return false;
 }
 
-function matchesTagFilter(workTagKeys: ReadonlySet<string>, requiredTagKeys: readonly string[]): boolean {
+function matchesTagFilter(
+  workTagKeys: ReadonlySet<string>,
+  requiredTagKeys: readonly string[],
+  tagMatch: TagMatchMode = 'and',
+): boolean {
+  if (requiredTagKeys.length === 0) return true;
+  if (tagMatch === 'or') {
+    for (const tagKey of requiredTagKeys) {
+      if (workTagKeys.has(tagKey)) return true;
+    }
+    return false;
+  }
   for (const tagKey of requiredTagKeys) {
     if (!workTagKeys.has(tagKey)) return false;
   }
@@ -332,15 +350,15 @@ export function registerCatalog(app: FastifyInstance, context: { db: DatabaseSyn
     const items = rows.slice(0, limit).map(row => ({ identity: JSON.parse(row.identity), complete: Boolean(row.complete), deleted: Boolean(row.deleted), sequence: row.sequence }));
     return { items, cursor: items.at(-1)?.sequence ?? after, hasMore: rows.length > limit };
   });
-  const allowedWorkQueryKeys = new Set(['q', 'source', 'status', 'category', 'uncategorized', 'tag', 'offset', 'limit']);
-  const allowedFilterQueryKeys = new Set(['q', 'source', 'status', 'category', 'uncategorized', 'tag']);
+  const allowedWorkQueryKeys = new Set(['q', 'source', 'status', 'category', 'uncategorized', 'tag', 'tagMatch', 'offset', 'limit']);
+  const allowedFilterQueryKeys = new Set(['q', 'source', 'status', 'category', 'uncategorized', 'tag', 'tagMatch']);
   app.get<{ Querystring: CatalogFilterQuery & { offset: number; limit: number } }>('/api/v1/catalog/works', { preValidation: async request => {
     if (Object.keys(request.query as object).some(key => !allowedWorkQueryKeys.has(key))) {
       throw problem(400, 'Unexpected catalog query parameter');
     }
   }, schema: {
     security,
-    description: 'Browse current indexed work summaries without synchronizing change history. Search matches a literal substring of the title (ASCII case-insensitive); source matches an exact plugin ID; status matches any selected canonical NovelStatus (effective override first, missing/legacy fallback to Ongoing); category and uncategorized match authenticated user-state category memberships (OR across selected categories and uncategorized); tag matches works containing every selected tag (AND, case-insensitive). chapterCount counts available nondeleted chapter packages regardless of media completeness. Ordered by title, then ID. Concurrent changes can shift offset pages.',
+    description: 'Browse current indexed work summaries without synchronizing change history. Search matches a literal substring of the title (ASCII case-insensitive); source matches an exact plugin ID; status matches any selected canonical NovelStatus (effective override first, missing/legacy fallback to Ongoing); category and uncategorized match authenticated user-state category memberships (OR across selected categories and uncategorized); tag matches works by selected tags (case-insensitive) using tagMatch=and (default, every selected tag) or tagMatch=or (any selected tag). chapterCount counts available nondeleted chapter packages regardless of media completeness. Ordered by title, then ID. Concurrent changes can shift offset pages.',
     querystring: { type: 'object', additionalProperties: false, properties: { ...catalogFilterQuerystringProperties, ...pagination(40) } },
     response: { 200: pageSchema(workSummarySchema) },
   } }, async request => {
@@ -374,7 +392,7 @@ export function registerCatalog(app: FastifyInstance, context: { db: DatabaseSyn
       if (categoryState && !matchesCategoryFilter(categoryState.categoriesOf(candidate), selectedCategories, filters.uncategorized)) continue;
       if (filters.tagKeys.length > 0) {
         const tagKeys = new Set(splitNovelTags(candidate.genres).map(tag => tag.toLowerCase()));
-        if (!matchesTagFilter(tagKeys, filters.tagKeys)) continue;
+        if (!matchesTagFilter(tagKeys, filters.tagKeys, filters.tagMatch)) continue;
       }
       matchedIds.push(candidate.id);
     }
@@ -392,7 +410,7 @@ export function registerCatalog(app: FastifyInstance, context: { db: DatabaseSyn
     }
   }, schema: {
     security,
-    description: 'List cross-filtered browse facets (sources, canonical publication statuses, authenticated user categories plus uncategorized count, and tags) for current indexed works.',
+    description: 'List cross-filtered browse facets (sources, canonical publication statuses, authenticated user categories plus uncategorized count, and tags) for current indexed works. When tagMatch=or, tags counts reflect all in-scope works while sources, statuses, and categories reflect OR-matched tags.',
     querystring: { type: 'object', additionalProperties: false, properties: catalogFilterQuerystringProperties },
     response: { 200: {
       type: 'object',
@@ -434,7 +452,7 @@ export function registerCatalog(app: FastifyInstance, context: { db: DatabaseSyn
       const matchSource = !filters.source || row.pluginId === filters.source;
       const matchStatus = selectedStatuses.size === 0 || selectedStatuses.has(row.status);
       const matchCategory = !includeCategories || matchesCategoryFilter(workCategories, selectedCategories, filters.uncategorized);
-      const matchTags = matchesTagFilter(workTagKeys, filters.tagKeys);
+      const matchTags = matchesTagFilter(workTagKeys, filters.tagKeys, filters.tagMatch);
       if (matchStatus && matchCategory && matchTags) {
         sourceCounts.set(row.pluginId, (sourceCounts.get(row.pluginId) ?? 0) + 1);
       }
@@ -445,7 +463,7 @@ export function registerCatalog(app: FastifyInstance, context: { db: DatabaseSyn
         if (workCategories.size === 0) uncategorizedCount += 1;
         else for (const categoryId of workCategories) categoryCounts.set(categoryId, (categoryCounts.get(categoryId) ?? 0) + 1);
       }
-      if (matchSource && matchStatus && matchCategory && matchTags) {
+      if (matchSource && matchStatus && matchCategory && (filters.tagMatch === 'or' || matchTags)) {
         for (const tag of workTags) {
           const key = tag.toLowerCase();
           const current = tagCounts.get(key);
